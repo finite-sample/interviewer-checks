@@ -504,11 +504,48 @@ def straightlining(
         ``p_value``, ``p_adjusted`` and ``flagged``. ``attrs`` holds the overall ``share`` and the confounding summary.
     """
     flat = straightlined(encode_items(df, items), numeric_values(df, items))
+    return _event_rates(df, interviewer, area, flat, "straightlined", alpha)
+
+
+def battery_nonresponse(
+    df: pd.DataFrame,
+    items: Sequence[Hashable],
+    interviewer: Hashable,
+    area: Hashable | None = None,
+    *,
+    reference: Hashable | None = None,
+    alpha: float = 0.05,
+) -> pd.DataFrame:
+    """Test excess interviews missing every item, optionally with an answered reference question.
+
+    Supply one row per interview eligible for the whole battery and reference. Convert only the
+    nonresponse codes of interest to pandas missing values. Restrict to comparable questionnaire
+    forms before calling. A reference changes the joint event, never the denominator.
+
+    The one-sided exact test holds fixed each area's event count and interviewer caseloads.
+    It assumes exchangeable assignments within areas. An area can also be a joint grouping of
+    geography, form and respondent characteristics. Results are unweighted.
+
+    Returns one row per interviewer. Counts and share cover all supplied interviews. The tested
+    count, tested share, expected share and p-values use only areas with multiple interviewers.
+    Bonferroni adjustment covers tested interviewers within this call.
+    """
+    if df.empty or len(items) == 0 or len(set(items)) != len(items):
+        raise ValueError("Supply interviews and distinct battery items")
+    if reference is not None and reference in items:
+        raise ValueError("The reference must be separate from the battery")
+    event = df[list(items)].isna().all(axis=1).to_numpy()
+    if reference is not None:
+        event = event & df[reference].notna().to_numpy()
+    return _event_rates(df, interviewer, area, event, "skipped_all", alpha)
+
+
+def _event_rates(df, interviewer, area, event, count_name, alpha):
     interviewer_codes, interviewer_values = labels(df, interviewer)
     area_codes, _ = labels(df, area)
     shared, confounding = _shared_areas(area_codes, interviewer_codes)
     area_size = np.bincount(area_codes)
-    area_flat = np.bincount(area_codes, weights=flat).astype(np.int64)
+    area_events = np.bincount(area_codes, weights=event).astype(np.int64)
 
     # Areas with the same margins have identical count distributions, across interviewers too.
     pmfs: dict[tuple[int, int, int], np.ndarray] = {}
@@ -517,21 +554,23 @@ def straightlining(
         own = interviewer_codes == code
         tested = own & shared
         mine = np.bincount(area_codes[tested], minlength=len(area_size))
-        cells = [(int(area_size[a]), int(area_flat[a]), int(mine[a])) for a in np.flatnonzero(mine)]
-        observed = int(flat[tested].sum())
+        cells = [(int(area_size[a]), int(area_events[a]), int(mine[a])) for a in np.flatnonzero(mine)]
+        observed = int(event[tested].sum())
         records.append(
             {
                 interviewer: value,
                 "interviews": int(own.sum()),
-                "straightlined": int(flat[own].sum()),
-                "share": float(flat[own].mean()),
+                count_name: int(event[own].sum()),
+                "share": float(event[own].mean()),
                 "tested": int(tested.sum()),
                 "expected_share": sum(k * n / big for big, k, n in cells) / tested.sum() if cells else np.nan,
                 "p_value": hypergeometric_sum_sf(cells, observed, pmfs) if cells else np.nan,
             }
         )
+        if count_name == "skipped_all":
+            records[-1]["tested_share"] = observed / tested.sum() if cells else np.nan
     table = pd.DataFrame(records)
     table["p_adjusted"] = bonferroni(table["p_value"].to_numpy())
     table["flagged"] = table["p_adjusted"] < alpha
-    table.attrs.update(share=float(flat.mean()), **confounding)
+    table.attrs.update(share=float(event.mean()), **confounding)
     return table

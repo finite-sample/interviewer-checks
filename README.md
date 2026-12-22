@@ -27,6 +27,7 @@ uv pip install -e .
 
 | Function | What it compares | Null | Catches |
 |---|---|---|---|
+| `battery_nonresponse(df, items, interviewer, area, reference=None)` | all items missing in the same interview, optionally with a reference answered | exact within-area allocation | selective nonresponse across topics |
 | `cluster_influence(df, estimate_fn, cluster)` | the estimate with each cluster left out against the full-data estimate | none (descriptive; shifts are scaled by the jackknife SE) | estimates that rest on a few interviewers |
 | `effect_heterogeneity(df, outcome, treatment, cluster, respondent=None, method="auto")` | each interviewer's treated-minus-control difference against the pooled one, with respondent-clustered SEs in long format | Cochran's Q across interviewers and per-interviewer z, judged by shuffling treatment within interviewer (max-T for the flags) when any arm has under 100 units, else chi-square and normal with Bonferroni | interviewer-specific treatment effects; interviewers with zero standard error |
 | `assignment_balance(df, treatment, cluster)` | each interviewer's treated count against the overall share | exact binomial, with Bonferroni; chi-square of interviewer × arm | interviews that skipped the randomization |
@@ -84,6 +85,25 @@ with items that share a respondent trait, about 1% of honest interviews are flag
 `percent_match` counts per interviewer but does not raise a flag on them. The interviewer-level question, "do close
 matches concentrate within interviewers?", goes to `interviewer_similarity`, whose shuffle null makes no independence
 assumption.
+
+## Missing whole batteries
+
+Did respondents skip every foreign affairs rating while still rating a domestic politician?
+First restrict to interviews eligible for all questions. Recode refusals and don't-knows as missing
+only if both are part of the event you want to measure. A routed skip belongs outside this sample.
+
+```python
+from interviewer_checks import battery_nonresponse
+
+rates = battery_nonresponse(eligible, ["us", "china", "iran"], "interviewer", "district", reference="domestic")
+```
+
+The numerator counts interviews missing all three ratings and answering the domestic item. The
+denominator includes everyone eligible, including people who skipped the reference. Omit
+`reference` to count all three missing regardless of the domestic response. Compare `tested_share`
+with `expected_share` on the same shared areas. The test reassigns whole interviews within area,
+preserving the tendency to skip multiple questions. A flag warrants checking assignment and
+questionnaire differences. If you search across batteries or years, adjust for that search too.
 
 ## Worked example (synthetic)
 
