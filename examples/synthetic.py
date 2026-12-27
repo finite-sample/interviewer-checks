@@ -32,6 +32,7 @@ result = screen(
     area="area",
     treatment="treated",
     outcome="support",
+    seed=0,
 )
 print(result.summary)
 print(result.table.head(4)[["interviewer", "effect_z", "share_treated", "repeated_share", "flags"]])

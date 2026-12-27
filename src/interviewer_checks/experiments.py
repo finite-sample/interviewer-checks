@@ -127,6 +127,25 @@ def _q_statistic(effects: np.ndarray, se: np.ndarray) -> np.ndarray:
     return np.where(np.all(se > 0, axis=-1), q, np.inf), centre
 
 
+def _peer_z(effects: np.ndarray, se: np.ndarray) -> np.ndarray:
+    """Contrast each effect with the independent precision-weighted estimate from the other clusters."""
+
+    def others(x: np.ndarray) -> np.ndarray:
+        # Subtracting one very large weight from the total can erase all of its peers.
+        left = np.cumsum(x[..., :-1], axis=-1)
+        right = np.cumsum(x[..., :0:-1], axis=-1)[..., ::-1]
+        out = np.zeros_like(x)
+        out[..., 1:] = left
+        out[..., :-1] += right
+        return out
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        weights = 1 / se**2
+        other_precision = others(weights)
+        reference = others(effects * weights) / other_precision
+        return (effects - reference) / np.sqrt(se**2 + 1 / other_precision)
+
+
 def _permutation_null(
     y: np.ndarray,
     treated: np.ndarray,
@@ -159,12 +178,11 @@ def _permutation_null(
     for start in range(0, n_permutations, batch):
         draws = min(batch, n_permutations - start)
         shuffled = shuffle_within(cluster_of_unit, labels_now, draws, rng)
-        effects, se, pooled = _cluster_effects(sums, counts, starts, shuffled)
+        effects, se, _ = _cluster_effects(sums, counts, starts, shuffled)
         effects, se = effects[:, tested], se[:, tested]
         null_q[start : start + draws] = _q_statistic(effects, se)[0]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            z = np.abs(effects - pooled[:, np.newaxis]) / se
-        null_z[start : start + draws] = np.where(se > 0, z, np.inf)
+        z = _peer_z(effects, se)
+        null_z[start : start + draws] = np.where(np.isfinite(z) & (se > 0), np.abs(z), np.inf)
     return null_q, null_z
 
 
@@ -181,29 +199,29 @@ def effect_heterogeneity(
     n_permutations: int = 9999,
     seed: int | None = None,
 ) -> pd.DataFrame:
-    """Each cluster's own treatment effect, compared with the pooled effect.
+    """Compare each cluster's treatment effect with the effects in the other eligible clusters.
 
     Mechanism: within each cluster (usually an interviewer), the effect is the difference between the mean outcome
     of treated and control rows. Its standard error is clustered on ``respondent`` when the data are long (several
-    outcome rows per respondent), otherwise each row is its own unit. ``z`` is ``(effect - pooled) / se``: how many of
-    its own standard errors a cluster's effect sits from the effect in the whole sample.
+    outcome rows per respondent), otherwise each row is its own unit. For each tested cluster, let m be the
+    inverse-variance weighted mean of the other tested effects, and P the sum of those other weights. Then
+    ``z = (effect - m) / sqrt(se**2 + 1/P)`` accounts for uncertainty in both estimates, assuming independent
+    clusters. The pooled difference in means in ``attrs["effect"]`` is descriptive. When treatment shares differ,
+    that difference can reflect the mix of clusters even if all within-cluster effects are equal.
 
-    The heterogeneity statistic is Cochran's Q, the standard one from meta-analysis: weight each tested cluster's
-    effect by its inverse variance, take the weighted mean (``centre``), and sum the weighted squared deviations from
-    it. (Summing the squared ``z`` against the pooled difference in means gives a slightly larger number, because the
-    weighted mean is the center that minimizes the sum.) Q is judged in one of two ways:
+    Cochran's Q sums the squared deviations from the inverse-variance weighted mean of all tested effects
+    (``centre``), each divided by the corresponding variance. Q is judged in one of two ways:
 
     - ``"chi2"``: against a chi-square with one fewer degree of freedom than tested clusters, and each ``z`` against
       a normal with a Bonferroni correction. Both treat the standard errors as known, which is close to true only
       when every arm of every tested cluster has many units; with few, Q and the largest ``|z|`` are too big too often.
-    - ``"permutation"``: subtract ``centre`` times the treatment indicator from the outcome, so that every cluster
-      has an effect near zero (the null of a common effect, with the common effect estimated), then shuffle the
-      treatment labels of units (respondents, or rows) within each cluster, which keeps each cluster's number of
-      treated and control units. Recompute Q and every tested cluster's ``|z|`` on each of ``n_permutations``
+    - ``"permutation"``: subtract ``centre`` times the treatment indicator from the outcome. Under the fitted
+      common-effect null, shuffle the treatment labels of units (respondents or rows) within each cluster. This
+      preserves each cluster's arm sizes. Recompute Q and each tested cluster's ``|z|`` on all ``n_permutations``
       shuffles. The p-value of Q is ``(1 + #{null Q >= observed}) / (1 + n_permutations)``. A cluster's ``p_value`` is
       the same share for its own ``|z|``, and ``p_adjusted`` compares its ``|z|`` with the largest ``|z|`` across
-      tested clusters in each shuffle (Westfall and Young's single-step max-T), which holds the chance of any false
-      flag at ``alpha`` without Bonferroni's slack. The standard errors are recomputed on every shuffle, so their
+      tested clusters in each shuffle (Westfall and Young's single-step max-T) to account for multiple comparisons.
+      The standard errors are recomputed on every shuffle, so their
       noise is in the reference distribution. A shuffle that leaves a tested cluster with a zero standard error
       counts as an infinite Q and ``|z|``, which can only make the test conservative. Plugging in the estimated
       common effect makes the test approximate rather than exact, and the shuffle requires that a respondent's
@@ -211,9 +229,9 @@ def effect_heterogeneity(
     - ``"auto"`` (default): permutation when any tested cluster has fewer than ``CHI2_MIN_ARM`` (100) units in its
       smaller arm, else chi-square. ``attrs["method"]`` says which ran.
 
-    A cluster is tested when it has at least ``min_respondents`` units, both arms, and a positive standard error. A
-    cluster with a standard error of zero (``zero_variance``: within each arm, every unit's mean outcome equals the arm
-    mean, as when an interviewer records the same answers for everyone) is left out of the test and reported, because
+    A comparison requires at least two eligible clusters. Each needs at least ``min_respondents`` units, both arms,
+    and a positive standard error. A cluster with a standard error of zero (``zero_variance``: within each arm, every
+    unit's mean outcome equals the arm mean) is left out of the test and reported, because
     that is itself a finding. ``flagged`` marks tested clusters with ``p_adjusted`` below ``alpha``.
 
     Args:
@@ -265,15 +283,16 @@ def effect_heterogeneity(
             }
         )
     table = pd.DataFrame(rows)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        table["z"] = (table["effect"] - pooled) / table["se"]
-    tested = ((table["respondents"] >= min_respondents) & np.isfinite(table["z"]) & (table["se"] > 0)).to_numpy()
-    table["tested"] = tested
+    tested = ((table["respondents"] >= min_respondents) & np.isfinite(table["effect"]) & (table["se"] > 0)).to_numpy()
+    table["z"] = np.nan
+    table["tested"] = tested & (tested.sum() >= 2)
 
     effects, ses = table.loc[tested, "effect"].to_numpy(), table.loc[tested, "se"].to_numpy()
     q, centre = _q_statistic(effects, ses) if tested.any() else (np.nan, np.nan)
     q, centre = float(q), float(centre)
-    dof = int(tested.sum() - 1)
+    dof = max(0, int(tested.sum()) - 1)
+    if dof:
+        table.loc[tested, "z"] = _peer_z(effects, ses)
     min_arm = int(table.loc[tested, ["treated", "control"]].min(axis=1).min()) if tested.any() else 0
     if method == "auto":
         method = "permutation" if tested.any() and min_arm < CHI2_MIN_ARM else "chi2"
