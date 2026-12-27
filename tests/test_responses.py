@@ -109,6 +109,58 @@ def test_interviewer_similarity_flags_copiers_only():
     assert (table.loc[COPIERS, "excess"] > 0.03).all()
 
 
+def test_similarity_conditions_on_having_a_comparable_pair():
+    # Only the first two interviews can be compared. Every defined agreement equals one.
+    df = pd.DataFrame({"who": np.repeat(range(4), 2), "answer": [1, 1] + [np.nan] * 6})
+    table = interviewer_similarity(df, ["answer"], "who", n_permutations=1999, seed=4)
+    assert table.loc[0, "expected"] == 1
+    assert table.loc[0, "p_value"] == table.attrs["p_value"] == 1
+    assert table.loc[0, "excess"] == table.attrs["excess"] == 0
+    assert 0 < table.loc[0, "valid_permutations"] < table.attrs["valid_permutations"] < 1999
+    assert table.loc[1:, "p_value"].isna().all()
+    assert not table["flagged"].any()
+
+
+def test_similarity_individual_and_pooled_tails_match_enumeration(monkeypatch):
+    # Of six ways to give two rows to A, A can compare only (0, 1) and (0, 2).
+    # B can compare those pairs when A gets their complements. Agreement is 1 or 0.
+    df = pd.DataFrame({"who": list("AABB"), "x": [1, 1, np.nan, np.nan], "y": [1, np.nan, 0, np.nan]})
+    labels = np.array([[int(i not in pair) for i in range(4)] for pair in itertools.combinations(range(4), 2)])
+    # The +1 correction supplies the observed assignment once.
+    monkeypatch.setattr("interviewer_checks.responses.shuffle_within", lambda *args: labels[1:])
+    table = interviewer_similarity(df, ["x", "y"], "who", n_permutations=5)
+    assert table.loc[0, "p_value"] == 1 / 2
+    assert table.loc[0, "valid_permutations"] == 1
+    assert table.loc[0, "expected"] == 0
+    assert np.isnan(table.loc[1, "p_value"])
+    assert table.attrs["p_value"] == 2 / 4
+    assert table.attrs["valid_permutations"] == 3
+    assert table.attrs["excess"] == pytest.approx(1 - 1 / 3)
+
+    monkeypatch.setattr("interviewer_checks.responses.shuffle_within", lambda *args: np.array([[0, 1, 1, 0]]))
+    unavailable = interviewer_similarity(df, ["x", "y"], "who", n_permutations=1)
+    assert unavailable.loc[0, "nearest_own"] == 1
+    assert unavailable.loc[0, "valid_permutations"] == unavailable.attrs["valid_permutations"] == 0
+    assert unavailable["p_value"].isna().all() and np.isnan(unavailable.attrs["p_value"])
+    assert not unavailable["flagged"].any()
+
+
+def test_similarity_adjusts_for_every_interviewer_who_can_receive_a_pair_within_an_area():
+    # A can receive a pair in area 1, B and D in area 2. C's interviews are in different
+    # areas and E's two interviews in the same area are in area 3, which has no eligible pair.
+    df = pd.DataFrame(
+        {
+            "who": list("AABCDE") + list("BBCDD") + list("EEF"),
+            "area": [1] * 6 + [2] * 5 + [3] * 3,
+            "item": [1, 1, 2, 3, 4, 5, 1, np.nan, 0, np.nan, np.nan, np.nan, np.nan, np.nan],
+        }
+    )
+    table = interviewer_similarity(df, ["item"], "who", "area", n_permutations=199, seed=0).set_index("who")
+    assert table.attrs["family_size"] == 3
+    assert table.drop("A")["p_value"].isna().all()
+    assert table.loc["A", "p_adjusted"] == 3 * table.loc["A", "p_value"]
+
+
 def test_pattern_repetition_catches_arm_specific_strings():
     df = make_survey(seed=4, areas=20, interviews_per_interviewer=80, fabricators=FABRICATORS)
     table = pattern_repetition(df, BATTERY, "interviewer", "area", strata="treated", n_simulations=1999, seed=0)

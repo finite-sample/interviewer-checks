@@ -204,6 +204,15 @@ def _shared_areas(area_codes: np.ndarray, interviewer_codes: np.ndarray) -> tupl
     }
 
 
+def _similarity_reference(observed: float, null: np.ndarray) -> tuple[float, float, int]:
+    """Condition on a comparable pair existing, for the observed labels and the shuffled labels alike."""
+    valid = null[np.isfinite(null)]
+    if not np.isfinite(observed) or not len(valid):
+        return np.nan, np.nan, len(valid)
+    p_value = permutation_p(valid[:, np.newaxis], np.array([observed]))[0]
+    return float(valid.mean()), float(p_value), len(valid)
+
+
 def interviewer_similarity(
     df: pd.DataFrame,
     items: Sequence[Hashable],
@@ -227,9 +236,18 @@ def interviewer_similarity(
     The null shuffles interviewer labels among the interviews of each area, keeping how many interviews each
     interviewer did there, and recomputes each interviewer's mean ``nearest_own``. Because the shuffle stays inside the
     area, local opinion (which makes neighbors alike) and the number of own interviews (more candidates give a
-    higher best match) are the same under the null as in the data. ``expected`` is the null mean, ``excess`` the
-    observed minus expected, ``p_value`` the share of shuffles at least as large, and ``flagged`` applies a Bonferroni
-    correction across tested interviewers.
+    higher best match) are the same under the null as in the data.
+
+    Missing answers can leave an interviewer without a pair meeting ``min_jointly_answered``. For each interviewer
+    and separately for the pooled comparison, keep only shuffles with at least one comparable same-interviewer
+    pair. This assumes interviewer labels are exchangeable within area, including for interviews with missing
+    answers. ``expected`` is the mean over these shuffles and ``excess`` is the observed minus expected agreement.
+    The p-value is (1 + shuffles at least as large as observed) / (1 + valid shuffles). It is missing if the
+    observed labels or all shuffles yield no comparable pair.
+
+    The Bonferroni correction counts each interviewer who could receive a comparable pair under any shuffle.
+    This requires at least two interviews in the same shared area and at least one comparable pair anywhere in
+    that area. The count stays fixed when labels are shuffled, even when some observed comparisons are missing.
 
     Interviewer and area are confounded when an area has a single interviewer: nothing can be shuffled, so those
     interviews are not compared, and ``attrs`` reports how much of the data that removes. If most areas have one
@@ -242,15 +260,16 @@ def interviewer_similarity(
         items: Columns compared.
         interviewer: Interviewer column.
         area: Area column; ``None`` treats the sample as one area.
-        n_permutations: Shuffles for the null; the smallest attainable p-value is ``1 / (n_permutations + 1)``.
+        n_permutations: Number of shuffles to draw. The smallest attainable p-value is ``1 / (valid_permutations + 1)``.
         min_jointly_answered: Share of items both interviews must answer for the pair to count.
         alpha: Family-wise error rate for ``flagged``.
         seed: Seed for the shuffles.
 
     Returns:
         One row per interviewer with ``interviews``, ``tested`` (interviews in areas shared with other interviewers),
-        ``nearest_own``, ``nearest_other``, ``expected``, ``excess``, ``p_value``, ``p_adjusted`` and ``flagged``.
-        ``attrs`` holds the pooled ``excess`` and ``p_value`` (all interviews at once) and the confounding summary:
+        ``nearest_own``, ``nearest_other``, ``expected``, ``excess``, ``valid_permutations``, ``p_value``,
+        ``p_adjusted`` and ``flagged``. ``attrs`` holds the pooled ``excess``, ``valid_permutations`` and ``p_value``,
+        the number of interviewers in the Bonferroni correction (``family_size``) and the confounding summary:
         ``areas``, ``single_interviewer_areas`` and ``single_interviewer_interviews`` (shares).
     """
     codes = encode_items(df, items)
@@ -263,12 +282,15 @@ def interviewer_similarity(
     rng = np.random.default_rng(seed)
 
     blocks = []
+    eligible = np.zeros(n_interviewers, dtype=bool)
     for code in np.unique(area_codes[shared]):
         members = np.flatnonzero(area_codes == code)
         agree = indicators[members] @ indicators[members].T
         both = answered[members] @ answered[members].T
         similarity = np.where(both >= min_both, agree / np.maximum(both, 1), -1.0)
         np.fill_diagonal(similarity, -1.0)
+        if similarity.max() >= 0:
+            eligible |= np.bincount(interviewer_codes[members], minlength=n_interviewers) >= 2
         blocks.append((members, similarity))
 
     def nearest(draws: np.ndarray, similarity: np.ndarray, own: bool) -> np.ndarray:
@@ -312,18 +334,19 @@ def interviewer_similarity(
             null_count[start : start + draws] += count
 
     with np.errstate(divide="ignore", invalid="ignore"):
-        nearest_own = observed_sum / observed_count
+        observed = observed_sum / observed_count
         null = null_sum / null_count
         pooled = observed_sum.sum() / observed_count.sum()
         pooled_null = null_sum.sum(axis=1) / null_count.sum(axis=1)
     tested = np.zeros(n_interviewers, dtype=np.int64)
     np.add.at(tested, interviewer_codes[shared], 1)
-    testable = observed_count > 0
-    observed = np.where(testable, nearest_own, np.nan)
-    has_null = bool(blocks) and n_permutations > 0
-    p_value = permutation_p(null, observed) if has_null else np.full(n_interviewers, np.nan)
-    with np.errstate(invalid="ignore"):
-        expected = np.where(testable, null.sum(axis=0) / np.isfinite(null).sum(axis=0), np.nan) if has_null else np.nan
+    expected = np.empty(n_interviewers)
+    p_value = np.empty(n_interviewers)
+    valid = np.empty(n_interviewers, dtype=np.int64)
+    for i in range(n_interviewers):
+        expected[i], p_value[i], valid[i] = _similarity_reference(observed[i], null[:, i])
+    pooled_expected, pooled_p, pooled_valid = _similarity_reference(pooled, pooled_null)
+    family_size = int(eligible.sum())
     table = pd.DataFrame(
         {
             interviewer: interviewer_values,
@@ -333,14 +356,17 @@ def interviewer_similarity(
             "nearest_other": np.where(other_count > 0, other_sum / np.maximum(other_count, 1), np.nan),
             "expected": expected,
             "excess": observed - expected,
+            "valid_permutations": valid,
             "p_value": p_value,
         }
     )
-    table["p_adjusted"] = bonferroni(table["p_value"].to_numpy())
+    table["p_adjusted"] = np.minimum(p_value * family_size, 1.0)
     table["flagged"] = table["p_adjusted"] < alpha
     table.attrs.update(
-        excess=float(pooled - pooled_null.mean()) if has_null else np.nan,
-        p_value=float(permutation_p(pooled_null[:, np.newaxis], np.array([pooled]))[0]) if has_null else np.nan,
+        excess=float(pooled - pooled_expected),
+        p_value=pooled_p,
+        valid_permutations=pooled_valid,
+        family_size=family_size,
         **confounding,
     )
     return table

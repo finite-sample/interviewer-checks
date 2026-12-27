@@ -217,3 +217,58 @@ def test_permutation_refuses_respondents_in_both_arms():
     with pytest.raises(ValueError, match="varies within 1 respondent"):
         effect_heterogeneity(df, "y", "t", "g", respondent="id", min_respondents=1, method="permutation")
     assert effect_heterogeneity(df, "y", "t", "g", respondent="id", min_respondents=1, method="chi2").attrs["df"] == 0
+
+
+@pytest.mark.parametrize("method", ["auto", "permutation"])
+def test_effect_flags_do_not_follow_interviewer_baselines(method):
+    # Both differences are zero, but a different mix of interviewers gives a pooled difference of .12.
+    df = pd.DataFrame(
+        {
+            "g": np.repeat([0, 1], 250),
+            "t": np.repeat([0, 1, 0, 1], [150, 100, 100, 150]),
+            "y": np.repeat([1, 0] * 4, [30, 120, 20, 80, 80, 20, 120, 30]),
+        }
+    )
+    table = effect_heterogeneity(df, "y", "t", "g", method=method, n_permutations=199, seed=2)
+    assert table.attrs["effect"] == pytest.approx(0.12)
+    assert table.attrs["q"] == pytest.approx(0)
+    assert table["tested"].all()
+    np.testing.assert_allclose(table["z"], 0, atol=1e-12)
+    np.testing.assert_allclose(table["p_adjusted"], 1)
+    assert not table.flagged.any()
+
+
+def test_effect_flags_compare_independent_groups_with_uncertainty_on_both_sides():
+    df = few_per_arm(np.random.default_rng(23), 5, 6)
+    table = effect_heterogeneity(df, "y", "t", "g", method="chi2", min_respondents=1)
+    for i, row in table.iterrows():
+        rest = table.drop(i)
+        weight = 1 / rest.se**2
+        reference = np.average(rest.effect, weights=weight)
+        expected = (row.effect - reference) / np.sqrt(row.se**2 + 1 / weight.sum())
+        assert row.z == pytest.approx(expected)
+        assert row.p_value == pytest.approx(2 * stats.norm.sf(abs(expected)))
+
+
+def test_effect_comparison_requires_a_peer():
+    df = few_per_arm(np.random.default_rng(9), 1, 12)
+    table = effect_heterogeneity(df, "y", "t", "g", method="chi2")
+    assert not table["tested"].any()
+    assert table[["z", "p_value", "p_adjusted"]].isna().all().all()
+    assert table.attrs["df"] == 0
+    assert np.isnan(table.attrs["p_value"])
+
+
+def test_changing_baseline_in_one_cluster_preserves_the_permutation_reference():
+    data = few_per_arm(np.random.default_rng(14), 5, 8).drop(index=[0, 1, 2, 3, 4, 24])
+
+    def check(frame):
+        return effect_heterogeneity(
+            frame, "y", "t", "g", min_respondents=1, method="permutation", n_permutations=499, seed=3
+        )
+
+    before = check(data)
+    after = check(data.assign(y=data.y + 10 * (data.g == 0)))
+    assert abs(before.attrs["effect"] - after.attrs["effect"]) > 1
+    assert before.attrs["q"] == pytest.approx(after.attrs["q"])
+    pd.testing.assert_frame_equal(before[["z", "p_value", "p_adjusted"]], after[["z", "p_value", "p_adjusted"]])

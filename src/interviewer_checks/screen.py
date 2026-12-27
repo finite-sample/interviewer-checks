@@ -76,17 +76,18 @@ def screen(
       interviews overlap their own previous interview more often than the survey-wide rate, and reports crowded days
       and short interviews.
 
-    The checks are deliberately generic. None looks for a particular string or pattern; together they ask whether an
-    estimate depends on a few interviewers, whether interviewers differ in their treatment effects more than
-    sampling noise allows, whether randomization was followed, and whether answers repeat within interviewers more
-    than local opinion explains.
+    With ``area``, repetition, straight-lining and interviewer similarity compare interviewers within each area.
+    They skip areas with only one interviewer. Repetition also keeps treatment arms separate when supplied.
+    The near-duplicate search still compares interviews across areas, using each area's answer frequencies
+    to estimate chance agreement. Treatment effects, influence, assignment balance and timing do not use
+    ``area``. Extra columns in ``df`` do not enter the checks automatically.
 
     Args:
         df: One row per interview.
         interviewer: Interviewer column.
         items: Questionnaire columns for the near-duplicate checks.
         pattern_items: Columns for answer strings and straight-lining; defaults to ``items``.
-        area: Area column (sampling point, district). The null distributions are built within it.
+        area: Grouping column for response checks, e.g. district. The default treats the survey as one area.
         treatment: 0/1 treatment column of a survey experiment.
         outcome: Numeric outcome column of the experiment.
         start: Interview start time (datetime or minutes).
@@ -111,14 +112,15 @@ def screen(
     lines = [f"{len(table)} interviewers, {len(df):,} interviews."]
 
     if area is not None:
-        per_area = df.groupby(area)[key].nunique()
-        single = np.mean(per_area == 1)
-        line = f"Areas ({area}): {len(per_area)}, {single:.0%} worked by a single interviewer."
-        if single > 0:
-            line += " There interviewer and area cannot be told apart, and the within-area checks skip them."
-        if single > 0.5:
-            line += " Most areas are confounded with interviewers; consider a coarser area."
-        lines.append(line)
+        unadjusted = []
+        if treatment is not None:
+            if outcome is not None:
+                unadjusted.extend(["treatment effects", "influence"])
+            unadjusted.append("assignment balance")
+        if start is not None:
+            unadjusted.append("timing")
+        if unadjusted:
+            lines.append(f"Checks without adjustment for {area}: {', '.join(unadjusted)}.")
 
     def merge(result: pd.DataFrame, columns: dict[str, str]) -> None:
         nonlocal table
@@ -144,7 +146,7 @@ def screen(
         lines.append(
             f"Pooled effect {attrs['effect']:.3f} (SE {attrs['se']:.3f}; {attrs['se_cluster']:.3f} clustered by "
             f"interviewer). Heterogeneity across interviewers: Q = {attrs['q']:.1f} on {attrs['df']} df, "
-            f"p = {attrs['p_value']:.3g} ({attrs['method']}). Interviewer effects off the pooled one: "
+            f"p = {attrs['p_value']:.3g} ({attrs['method']}). Interviewer effects that differ from their peers: "
             f"{_names(effects, key, effects['flagged'])}. No variation in the outcome: "
             f"{', '.join(map(str, attrs['zero_variance'])) or 'none'}."
         )
@@ -184,16 +186,33 @@ def screen(
             repetition,
             {"repeated_share": "repeated_share", "expected_share": "repeated_expected", "flagged": "flag_repetition"},
         )
-        lines.append(
-            f"Repeated answer strings beyond what the area produces: {_names(repetition, key, repetition['flagged'])}."
-        )
         flat = straightlining(df, pattern_items, key, area, alpha=alpha)
         results["straightlining"] = flat
         merge(flat, {"share": "straightline_share", "flagged": "flag_straightlining"})
-        lines.append(
-            f"Straight-lining ({flat.attrs['share']:.1%} of interviews overall) above the area rate: "
-            f"{_names(flat, key, flat['flagged'])}."
-        )
+        shared = repetition["tested"].sum()
+        if area is not None:
+            lines.append(
+                f"Areas ({area}): {repetition.attrs['areas']:,}. {shared:,} of {len(df):,} interviews "
+                "are in areas with multiple interviewers."
+            )
+        if shared:
+            groups = []
+            if area is not None:
+                groups.append("area")
+            if treatment is not None:
+                groups.append("treatment arm")
+            scope = "within " + " and ".join(groups) if groups else "across the survey"
+            lines.append(
+                f"Repeated answer strings beyond chance (shuffled {scope}): "
+                f"{_names(repetition, key, repetition['flagged'])}."
+            )
+            rate = "area" if area is not None else "survey"
+            lines.append(
+                f"Straight-lining ({flat.attrs['share']:.1%} of interviews overall) above the {rate} rate: "
+                f"{_names(flat, key, flat['flagged'])}."
+            )
+        else:
+            lines.append("Repetition and straight-lining could not be tested. No area has multiple interviewers.")
 
     if items is not None:
         matches = percent_match(df, items, area=area, interviewer=key, alpha=alpha)
@@ -204,6 +223,8 @@ def screen(
         )
         counts = counts.reset_index()
         table = table.merge(counts, on=key, how="left")
+        if area is not None:
+            lines.append("The near-duplicate search covers all areas. Chance agreement uses each area's answer rates.")
         lines.append(
             f"Near duplicates over {matches.attrs['items']} items: {matches.attrs['share_at_85']:.1%} of interviews "
             f"have a best match >= 0.85 and {matches.attrs['exact_duplicate_pairs']} pairs match exactly; "
@@ -214,11 +235,15 @@ def screen(
         results["interviewer_similarity"] = similarity
         merge(similarity, {"excess": "similarity_excess", "flagged": "flag_similarity"})
         attrs = similarity.attrs
-        lines.append(
-            f"Closest same-interviewer twin vs. shuffled labels within area: {attrs['excess']:+.3f} agreement "
-            f"(permutation p = {attrs['p_value']:.3g}); interviewers whose interviews resemble each other beyond "
-            f"chance: {_names(similarity, key, similarity['flagged'])}."
-        )
+        if np.isfinite(attrs["excess"]):
+            scope = "within area" if area is not None else "across the survey"
+            lines.append(
+                f"Closest same-interviewer twin vs. shuffled labels {scope}: {attrs['excess']:+.3f} agreement "
+                f"(permutation p = {attrs['p_value']:.3g}). Interviewers whose interviews resemble each other beyond "
+                f"chance: {_names(similarity, key, similarity['flagged'])}."
+            )
+        else:
+            lines.append("No pooled comparison of interviewer similarity was possible.")
 
     if start is not None:
         times = interview_clock(

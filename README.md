@@ -29,7 +29,7 @@ uv pip install -e .
 |---|---|---|---|
 | `battery_nonresponse(df, items, interviewer, area, reference=None)` | all items missing in the same interview, optionally with a reference answered | exact within-area allocation | selective nonresponse across topics |
 | `cluster_influence(df, estimate_fn, cluster)` | the estimate with each cluster left out against the full-data estimate | none (descriptive; shifts are scaled by the jackknife SE) | estimates that rest on a few interviewers |
-| `effect_heterogeneity(df, outcome, treatment, cluster, respondent=None, method="auto")` | each interviewer's treated-minus-control difference against the pooled one, with respondent-clustered SEs in long format | Cochran's Q across interviewers and per-interviewer z, judged by shuffling treatment within interviewer (max-T for the flags) when any arm has under 100 units, else chi-square and normal with Bonferroni | interviewer-specific treatment effects; interviewers with zero standard error |
+| `effect_heterogeneity(df, outcome, treatment, cluster, respondent=None, method="auto")` | each interviewer's treated-minus-control difference against a precision-weighted average of the others, with respondent-clustered SEs in long format | Cochran's Q across interviewers and per-interviewer z, judged by shuffling treatment within interviewer (max-T for the flags) when any arm has under 100 units, else chi-square and normal with Bonferroni | interviewer-specific treatment effects; interviewers with zero standard error |
 | `assignment_balance(df, treatment, cluster)` | each interviewer's treated count against the overall share | exact binomial, with Bonferroni; chi-square of interviewer × arm | interviews that skipped the randomization |
 | `percent_match(df, items, area=None)` | each interview's best match (share of identical answers) against the agreement expected by chance from item distributions in its area | items agree independently with those chances; Bonferroni over all pairs searched | copied or duplicated interviews |
 | `interviewer_similarity(df, items, interviewer, area)` | how close each interview's nearest twin among the same interviewer's work is, against shuffled interviewer labels | shuffle interviewer labels within area | interviewers whose interviews resemble each other |
@@ -43,28 +43,44 @@ Each docstring spells out the mechanism, so `help(interviewer_checks.percent_mat
 
 ### Three design choices that matter
 
-**Nulls condition on area.** People who live near each other answer alike. If interviewers work in different areas,
-"interviewer X's answers are unusual" may just mean that X works somewhere unusual. So every interviewer-level null
-shuffles interviewer labels *within* an area and keeps how many interviews each interviewer did there. That way an
-interviewer is compared only with neighbors who interviewed the same population.
+**Who is a fair comparison?** People who live near each other answer alike. So `pattern_repetition`,
+`straightlining`, `interviewer_similarity` and `battery_nonresponse` compare interviewers within the area
+you supply. Repetition also keeps treatment arms separate when you pass `treatment` to `screen`. The four
+checks leave out areas with a single interviewer and report how much of the sample that costs in
+`single_interviewer_areas` and `single_interviewer_interviews`. In the Pakistan example, only 136 of 5,444
+interviews are in sampling points shared by interviewers. Using districts retains all 5,444 but mixes villages.
 
-The weak point is that an area worked by a single interviewer can't be shuffled. There, interviewer and area are the
-same thing, and no data-only check can tell them apart. Each check reports `single_interviewer_areas` and
-`single_interviewer_interviews` in `.attrs` and leaves those interviews out. If most of your sampling points have one
-interviewer (common: one interviewer per cluster is a standard field design), pass a coarser area such as the district.
-Then remember that the comparison also absorbs differences between villages inside the district. The case study below
-shows what that costs.
+To compare respondents in the same district and language group, for example, define that group explicitly.
+Choose the characteristics before looking at the answers and check how many interviews still have a comparison.
 
-**Interviewer effects are judged by permutation when arms are small.** Cochran's Q adds up each interviewer's
-squared z, and each z divides by a standard error estimated from that interviewer's own few respondents. A noisy
-standard error is sometimes far too small, so the squared z has a heavier tail than the chi-square assumes, and the
+```python
+group = df.groupby(["district", "language"], dropna=False).ngroup()
+result = screen(df.assign(group=group), "interviewer", pattern_items=items, area="group")
+print(result.summary)
+```
+
+Extra columns do not enter automatically. `percent_match` uses local answer rates to calculate chance agreement
+but searches across areas unless called directly with `within_area=True`. Treatment effects, assignment balance,
+timing and the difference in means used for influence in `screen` do not adjust for area. To measure influence on
+a covariate-adjusted estimate, pass the estimator to `cluster_influence`.
+
+**Interviewer effects are judged by permutation when arms are small.** Compare each interviewer's effect with
+the average effect among the other eligible interviewers. Weight each of those effects by its precision
+(the inverse of its estimated variance). The z-score divides the difference by the standard error of the
+difference, accounting for uncertainty on both sides. This assumes independent interviewers. The overall
+treated-minus-control difference is still reported. It can differ from every interviewer's effect if treatment
+shares and baseline responses vary together.
+
+Cochran's Q sums squared deviations from the precision-weighted average of all eligible effects, each divided
+by that interviewer's estimated variance. With only a few respondents per interviewer, a noisy
+standard error is sometimes far too small, so the contribution to Q has a heavier tail than the chi-square assumes, and the
 excess adds up over interviewers. With a common effect, 4 respondents per arm and 30 interviewers, Q against
 chi-square rejects at 5% in 73% of simulated surveys; with 10 per arm and 60 interviewers, in 34%; even with 50 per
 arm it rejects in 7-9%. `effect_heterogeneity` therefore removes the estimated common effect and shuffles treatment
 labels within each interviewer, keeping each interviewer's number of treated and control respondents, and recomputes
 Q and every z on each shuffle. In the same simulations that rejects in 4-6%. The flags compare each interviewer's
-|z| with the largest |z| in each shuffle (Westfall and Young's max-T), which holds the chance of any false flag near
-5% (6% against Bonferroni's 62% at 4 per arm). `method="auto"` uses this whenever some tested interviewer has fewer
+|z| with the largest |z| in each shuffle (Westfall and Young's max-T), to account for testing multiple
+interviewers. `method="auto"` uses this whenever some tested interviewer has fewer
 than 100 respondents in an arm, which in practice is most surveys; `attrs["method"]` says which ran. The shuffle tests
 that treatment shifts every respondent's outcome by the same amount. If treatment also changes how spread out the
 answers are, it over-rejects with very few respondents per arm (15-30% in simulation when the treated SD is twice the
@@ -84,7 +100,9 @@ genuine respondents agree more often than that predicts. In simulation, with ind
 with items that share a respondent trait, about 1% of honest interviews are flagged. `screen` therefore reports
 `percent_match` counts per interviewer but does not raise a flag on them. The interviewer-level question, "do close
 matches concentrate within interviewers?", goes to `interviewer_similarity`, whose shuffle null makes no independence
-assumption.
+assumption. When missing answers leave no comparable pair on a shuffle, that shuffle supplies no
+evidence about similarity. The table and its `.attrs` report `valid_permutations` for the individual and pooled
+comparisons. A missing p-value means a comparison could not be made.
 
 ## Missing whole batteries
 
@@ -119,6 +137,7 @@ result = screen(
     area="area",
     treatment="treated",
     outcome="support",
+    seed=0,
 )
 print(result.summary)
 print(result.table.head(4)[["interviewer", "effect_z", "share_treated", "repeated_share", "flags"]])
@@ -126,23 +145,23 @@ print(result.table.head(4)[["interviewer", "effect_z", "share_treated", "repeate
 
 ```
 60 interviewers, 7,200 interviews.
-Areas (area): 20, 0% worked by a single interviewer.
-Pooled effect -0.028 (SE 0.004; 0.005 clustered by interviewer). Heterogeneity across interviewers: Q = 99.6 on 59 df, p = 0.0021 (permutation). Interviewer effects off the pooled one: 12. No variation in the outcome: none.
+Checks without adjustment for area: treatment effects, influence, assignment balance.
+Pooled effect -0.028 (SE 0.004; 0.005 clustered by interviewer). Heterogeneity across interviewers: Q = 99.6 on 59 df, p = 0.0021 (permutation). Interviewer effects that differ from their peers: 12. No variation in the outcome: none.
 Leaving one interviewer out moves the effect most for 12 (-0.0043, -0.8 jackknife SE), 22 (-0.0013, -0.2 jackknife SE), 14 (+0.0010, +0.2 jackknife SE).
 Assignment: 49.5% treated overall; interviewer x treatment chi2 = 68.4 on 59 df, p = 0.188. Lopsided interviewers: none.
-Repeated answer strings beyond what the area produces: 12.
+Areas (area): 20. 7,200 of 7,200 interviews are in areas with multiple interviewers.
+Repeated answer strings beyond chance (shuffled within area and treatment arm): 12.
 Straight-lining (9.3% of interviews overall) above the area rate: none.
 Flagged by two or more checks: 12.
   interviewer  effect_z  share_treated  repeated_share               flags
-0          12  6.140406       0.350000        0.583333  effect, repetition
-1           0  1.873818       0.508333        0.075000                    
-2           1 -1.917643       0.508333        0.075000                    
-3           2 -1.006649       0.558333        0.091667                    
+0          12  6.188764       0.350000        0.583333  effect, repetition
+1           0  1.881900       0.508333        0.075000
+2           1 -1.943970       0.508333        0.075000
+3           2 -1.021587       0.558333        0.091667
 ```
 
-The planted interviewer is the only one flagged twice, and the only one flagged at all by the effect check. (Under
-the chi-square reference with Bonferroni, interviewer 22 was flagged as well, a false positive; any reference holds the
-chance of a false flag to about 5% per check, not zero.) Interviewer 12's 35% treated share over 120
+The planted interviewer is the only one flagged twice, and the only one flagged at all by the effect check.
+Interviewer 12's 35% treated share over 120
 interviews is not enough for the balance check after correcting for 60 interviewers. A single flag is a lead to
 follow up, not a finding.
 
@@ -168,11 +187,11 @@ Output (verbatim):
 ## effect_heterogeneity (long format, SEs clustered on respondent)
 pooled ATE -0.013 (SE 0.005); Cochran's Q = 118.0 on 59 df, p = 0.0003 (permutation, smallest arm 7); zero standard error: [33, 35]
  interviewer  respondents  treated  control  effect    se     z   p_value  p_adjusted  flagged
-          35           12        4        8   0.000 0.000   inf       NaN         NaN    False
-          33           12        4        8   0.000 0.000   inf       NaN         NaN    False
-          71           51       17       34   0.057 0.010 7.096 5.000e-05   1.000e-04     True
-          37          160       60      100   0.082 0.024 4.002 4.000e-04   2.995e-02     True
-           7          101       48       53   0.037 0.021 2.349 2.290e-02   8.134e-01    False
+          71           51       17       34   0.057 0.010 6.648 5.000e-05   1.000e-04     True
+          37          160       60      100   0.082 0.024 3.728 7.000e-04   4.850e-02     True
+           7          101       48       53   0.037 0.021 2.034 4.465e-02   9.554e-01    False
+          34           46       23       23   0.027 0.017 1.953 6.140e-02   9.749e-01    False
+           5          186       93       93   0.013 0.021 0.924 3.611e-01   1.000e+00    False
 without 7, 37, 71: ATE -0.021; Q = 52.6 on 56 df, p = 0.754 (permutation)
 
 ## pattern_repetition (strings over the four policies, by arm, shuffled within district)
@@ -189,23 +208,24 @@ flagged: [7, 10, 12, 22, 24, 29, 37, 41, 44, 45, 55, 56, 61, 63, 66, 71]
 
 ## screen (one row per interview; outcome = mean support over the four policies)
 75 interviewers, 5,444 interviews.
-Areas (district): 50, 0% worked by a single interviewer.
-Pooled effect -0.013 (SE 0.005; 0.007 clustered by interviewer). Heterogeneity across interviewers: Q = 118.0 on 59 df, p = 0.00025 (permutation). Interviewer effects off the pooled one: 37, 71. No variation in the outcome: 33, 35.
+Checks without adjustment for district: treatment effects, influence, assignment balance.
+Pooled effect -0.013 (SE 0.005; 0.007 clustered by interviewer). Heterogeneity across interviewers: Q = 118.0 on 59 df, p = 0.00025 (permutation). Interviewer effects that differ from their peers: 37, 71. No variation in the outcome: 33, 35.
 Leaving one interviewer out moves the effect most for 37 (-0.0047, -0.7 jackknife SE), 66 (+0.0022, +0.3 jackknife SE), 71 (-0.0018, -0.3 jackknife SE).
 Assignment: 49.2% treated overall; interviewer x treatment chi2 = 76.3 on 74 df, p = 0.404. Lopsided interviewers: none.
-Repeated answer strings beyond what the area produces: 7, 10, 12, 22, 24, 29, 37, 41, 44, 45, 46, 55, 56, 61, 63, 66, 71.
+Areas (district): 50. 5,444 of 5,444 interviews are in areas with multiple interviewers.
+Repeated answer strings beyond chance (shuffled within area and treatment arm): 7, 10, 12, 22, 24, 29, 37, 41, 44, 45, 46, 55, 56, 61, 63, 66, 71.
 Straight-lining (21.1% of interviews overall) above the area rate: 3, 11, 15, 23, 26, 32, 33, 41, 57, 60, 62, 66.
-Flagged by two or more checks: 33, 37, 41, 66, 71. 
+Flagged by two or more checks: 33, 37, 41, 66, 71.
 
 interviewer  interviews  effect_z  ate_shift  share_treated  repeated_share                         flags
-         33          12       inf  3.560e-04          0.333           0.000 zero_variance, straightlining
-         37         160     4.002 -4.667e-03          0.375           0.569            effect, repetition
-         41         192     0.655 -6.466e-04          0.516           0.260    repetition, straightlining
-         66         174    -2.139  2.161e-03          0.483           0.092    repetition, straightlining
-         71          51     7.096 -1.823e-03          0.333           0.843            effect, repetition
-          3         279    -0.497 -1.338e-03          0.523           0.014                straightlining
-          7         101     2.349 -1.142e-03          0.475           0.594                    repetition
-         10          60     0.744 -5.546e-05          0.400           0.183                    repetition 
+         33          12       NaN  3.560e-04          0.333           0.000 zero_variance, straightlining
+         37         160     3.728 -4.667e-03          0.375           0.569            effect, repetition
+         41         192     0.216 -6.466e-04          0.516           0.260    repetition, straightlining
+         66         174    -2.404  2.161e-03          0.483           0.092    repetition, straightlining
+         71          51     6.648 -1.823e-03          0.333           0.843            effect, repetition
+          3         279    -1.088 -1.338e-03          0.523           0.014                straightlining
+          7         101     2.034 -1.142e-03          0.475           0.594                    repetition
+         10          60     0.542 -5.546e-05          0.400           0.183                    repetition
 
 ## percent_match over the whole questionnaire (chance agreement from sampling-point marginals)
 92 items; best match >= 0.85: 40.5%; exact-duplicate pairs: 175; beyond chance (independent items): 940
@@ -217,9 +237,11 @@ What the generic checks find, and what they miss:
 - **Treatment-effect heterogeneity is the strongest signal.** Interviewers differ in their effects more than noise
   allows (Q = 118.0 on 59 df). The smallest tested interviewer has 7 respondents in an arm, so the test shuffles
   treatment within interviewer; 4 of 19,999 shuffles reach the observed Q (p = 0.0003). The two most extreme
-  interviewers, 71 and 37, survive the max-T correction over 60 interviewers (adjusted p = 0.0001 and 0.03). Interviewer 7 is next (z = 2.3, unadjusted p = 0.02), but not once you correct for looking at 60
-  interviewers. Without 7, 37 and 71, the pooled effect moves from −0.013 to −0.021 and the heterogeneity disappears
-  (Q = 52.6 on 56 df, p = 0.76). Interviewers 33 and 35 have zero standard error: every respondent's answers equal
+  interviewers, 71 and 37, have adjusted p-values of 0.0001 and 0.0485 after the max-T correction over
+  60 interviewers. The second is close enough to 0.05 that changing the random seed can change the flag.
+  Interviewer 7 has z = 2.03 and an unadjusted p-value of 0.045, which rises to 0.955 after correction.
+  Without 7, 37 and 71, the pooled effect moves from −0.013 to −0.021 and the heterogeneity disappears
+  (Q = 52.6 on 56 df, p = 0.754). Interviewers 33 and 35 have zero standard error: every respondent's answers equal
   their arm's mean, so neither interviewer has any respondent-to-respondent variation. Both runs drop the 35
   respondents who got both endorsed and unendorsed items, because they belong to neither arm and the shuffle moves
   whole respondents. Keeping them lowers Q to 93.1, almost entirely because of one respondent of interviewer 71,
@@ -423,8 +445,8 @@ ever reserved against never, all councils: 57.6%; chi2 = 28.4 on 26 df, p = 0.34
 194 cells; 12 interviewers with at least two cells in each arm (smallest arm 2). Pooled change 0.258 (SE 0.112; 0.110 clustered by interviewer); Cochran's Q = 32.1 on 11 df
 against chi-square: p = 0.001, flagged 1; against 9,999 relabelings within interviewer (permutation, chosen by method='auto'): p = 0.196, flagged 0
  interviewer  treated  control  effect    se      z  p_value_chi2  p_adjusted_chi2  p_value_perm  p_adjusted_perm
-          81        3        6   1.056 0.211  3.785     1.537e-04            0.002         0.055            0.258
-          83        4        7  -0.517 0.284 -2.724     6.441e-03            0.077         0.017            0.545
+          81        3        6   1.056 0.211  3.993     6.526e-05        7.831e-04         0.051            0.182
+          83        4        7  -0.517 0.284 -2.726     6.416e-03        7.700e-02         0.028            0.518
           80        3        5   0.044 0.121 -1.762     7.807e-02            0.937         0.225            0.901
          107        3        4  -0.217 0.274 -1.731     8.345e-02            1.000         0.184            0.911
          103        3        5   0.618 0.310  1.163     2.450e-01            1.000         0.357            0.992
@@ -487,11 +509,11 @@ What this shows:
   that only 20 councils were reserved twice. It does mean those interviewers contribute nothing to the within-
   interviewer contrast.
 - **(b) No reliable interviewer heterogeneity, and no interviewer carries the result.** Against chi-square, Q = 32.1
-  on 11 df gives p = 0.001 and interviewer 81 survives Bonferroni (z = 3.8). Both rest on standard errors computed
+  on 11 df gives p = 0.001 and interviewer 81 survives Bonferroni (z = 3.99). Both rest on standard errors computed
   from two to four councils per arm, which are too noisy for those references; the simulations above show how far
   they over-reject in this regime. With so few councils, `method="auto"` shuffles which of an interviewer's councils
   count as twice-reserved, with the common effect removed. Then Q has p = 0.20 (the shuffled Q averages 23.5 against
-  a chi-square mean of 11), and interviewer 81 has p = 0.055 alone and 0.26 after max-T, so nothing is flagged. The
+  a chi-square mean of 11), and interviewer 81 has p = 0.051 alone and 0.182 after max-T, so nothing is flagged. The
   shuffle assumes treatment shifts outcomes without changing their spread; here the within-interviewer spread of the
   gap is the same in both arms (SD 0.487 twice-reserved, 0.485 never). Leaving out any one interviewer
   keeps the headline between 0.159 and 0.246, at least 2.8 council-jackknife SEs from zero. The largest shifts are 83
@@ -530,7 +552,7 @@ respondents resemble each other and items are correlated. The fixture is [`tests
   interviewers.
 - **Few respondents per arm.** With 30 interviewers, 4 respondents per arm and one common effect, Q against
   chi-square rejects in more than 40% of 60 simulated surveys and Bonferroni flags someone in more than 30%, while the
-  permutation reference stays at or below 12% on both (about 5% over 1,000 runs). A test checks that every shuffle
+  permutation reference stays at or below 12% on both. A test checks that every shuffle
   keeps each interviewer's number of treated and control units; letting the shuffle cross interviewers fails it, and
   fails the test that a planted interviewer-specific effect is still found. Another checks that the vectorized
   statistics on the observed labels equal the table's, in long format with respondent clusters.
@@ -549,11 +571,6 @@ respondents resemble each other and items are correlated. The fixture is [`tests
 - **Expected agreement.** With eight lopsided binary items, the raw 85% rule flags nearly everyone, while the
   expected-agreement test flags no one.
 
-Power depends on how noisy genuine answers are. In these simulations a planted interviewer with 160 interviews is
-caught by `effect_heterogeneity` in about 95% of runs when genuine answers bunch near the top of the scale, and in
-about 70% when they spread across it. With 80 interviews the rates are lower. Pattern repetition has more power
-against fixed strings, and balance has less power against moderate skew.
-
 ## Prior art: what exists and why this package
 
 The searches covered CRAN, PyPI, SSC, and the survey-methods literature, in November 2026:
@@ -568,10 +585,9 @@ The searches covered CRAN, PyPI, SSC, and the survey-methods literature, in Nove
   indices, Mahalanobis distance). They work at the respondent level and have no interviewer or area structure.
 - **PyPI `survey-dud-detector`** (0.2, 2020; inactive) checks individual responses for straight-lining and
   implausible combinations.
-- No maintained package on CRAN or PyPI implements interviewer-level checks for survey experiments. That means
-  effect heterogeneity by interviewer, leave-one-interviewer-out influence, or assignment balance by interviewer. No
-  package implements a percent match judged against expected agreement either. The falsification literature below
-  describes methods mostly as one-off analyses or unreleased code.
+- [IPA's high-frequency checks](https://data.poverty-action.org/data-quality/high-frequency-checks.html)
+  help teams monitor interviews during fieldwork. Here the same interviewer identifiers also connect answer
+  patterns and interview timing to the assignment of treatment and the estimate from a survey experiment.
 
 ## Related work
 
