@@ -86,10 +86,14 @@ def clock_flags(
     frame = keys.assign(_start=df[start], _minutes=minutes)[timed & keys.notna().all(axis=1)]
     rows = np.flatnonzero((timed & keys.notna().all(axis=1)).to_numpy())
     frame.index = rows
-    if pd.api.types.is_datetime64_any_dtype(df[start]):
+    if end is not None:
+        frame["_end"] = df[end].iloc[rows].array
+    elif pd.api.types.is_datetime64_any_dtype(df[start]):
         frame["_end"] = frame["_start"] + pd.to_timedelta(frame["_minutes"], unit="min")
     else:
-        frame["_end"] = frame["_start"].astype(np.float64) + frame["_minutes"]
+        # Allow one rounding step when adding fractional minutes (0.1 + 0.2 versus 0.3).
+        computed = frame["_start"].astype(np.float64) + frame["_minutes"]
+        frame["_end"] = np.nextafter(computed, -np.inf)
     frame = frame.sort_values([*key_columns, "_start"], kind="mergesort")
     previous_end = frame.groupby(key_columns, sort=False)["_end"].transform(lambda s: s.cummax().shift())
 
@@ -99,7 +103,7 @@ def clock_flags(
     follows = np.zeros(len(df), dtype=bool)
     overlap = np.zeros(len(df), dtype=bool)
     follows[frame.index] = previous_end.notna().to_numpy()
-    overlap[frame.index] = (frame["_start"] < previous_end).to_numpy()
+    overlap[frame.index] = (frame["_start"] < previous_end).to_numpy(dtype=bool, na_value=False)
     result["follows"] = follows
     result["overlap"] = overlap
     result["short"] = timed & (minutes < min_minutes) if min_minutes is not None else False
@@ -121,11 +125,12 @@ def interview_clock(
 ) -> pd.DataFrame:
     """Per interviewer: how often their recorded interview times overlap, how crowded their days are, how short.
 
-    Mechanism: :func:`clock_flags` marks each interview that starts before the same interviewer's previous
-    interview that day has ended. ``overlap_share`` is the share of an interviewer's ``follows`` interviews (those
+    Mechanism: :func:`clock_flags` marks each interview that starts before any earlier interview by the same
+    interviewer that day has ended. ``overlap_share`` is the share of an interviewer's ``follows`` interviews (those
     with an earlier interview that day, the only ones that can overlap) that do. Honest paper schedules produce a
-    few overlaps through rounding and slips of the pen, so the flag is relative: an exact one-sided binomial test of
-    the interviewer's overlap count against the survey-wide overlap rate, with a Bonferroni correction. The null is
+    few overlaps through rounding and slips of the pen, so the flag is relative: a one-sided binomial test of
+    the interviewer's overlap count against the survey-wide overlap rate, with a Bonferroni correction.
+    Estimating the rate from the same survey makes this an approximate screen. The null is
     that every interviewer makes clock errors at the same rate. It says nothing when the whole survey's clocks are
     wrong, and a flagged interviewer's times are impossible, which is not the same as invented answers.
 
