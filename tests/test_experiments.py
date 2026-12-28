@@ -272,3 +272,10 @@ def test_changing_baseline_in_one_cluster_preserves_the_permutation_reference():
     assert abs(before.attrs["effect"] - after.attrs["effect"]) > 1
     assert before.attrs["q"] == pytest.approx(after.attrs["q"])
     pd.testing.assert_frame_equal(before[["z", "p_value", "p_adjusted"]], after[["z", "p_value", "p_adjusted"]])
+
+
+def test_balance_requires_two_observed_arms():
+    for treatment in ([], [0, 0], [1, 1]):
+        df = pd.DataFrame({"treated": treatment, "who": range(len(treatment))})
+        with pytest.raises(ValueError, match="both treatment arms"):
+            assignment_balance(df, "treated", "who")

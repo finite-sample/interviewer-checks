@@ -97,3 +97,18 @@ def test_flags_follow_rows_not_index_labels():
     )
     assert (relabelled["overlap"].to_numpy() == expected["overlap"].to_numpy()).all()
     assert expected.loc[shuffled["interviewer"] == 7, "overlap"].mean() > 0.8
+
+
+def test_touching_fractional_minutes_do_not_overlap():
+    df = pd.DataFrame({"who": [1, 1, 2, 2], "start": [0.3, 0.9, 0.1, 0.3], "end": [0.9, 1.0, 0.3, 1.0]})
+    df["duration"] = [0.6, 0.1, 0.2, 0.7]
+    for timing in ({"end": "end"}, {"duration": "duration"}):
+        assert not clock_flags(df, "who", "start", **timing)["overlap"].any()
+        earlier = df.copy()
+        earlier.loc[[1, 3], "start"] -= 1e-9
+        assert clock_flags(earlier, "who", "start", **timing)["overlap"].tolist() == [False, True, False, True]
+
+
+def test_nullable_clock_keeps_first_interview_unflagged():
+    df = pd.DataFrame({"who": [1, 1, 1], "s": [2, 4, 5], "e": pd.array([4, 6, 7], dtype="Int64")})
+    assert clock_flags(df, "who", "s", end="e")["overlap"].tolist() == [False, False, True]

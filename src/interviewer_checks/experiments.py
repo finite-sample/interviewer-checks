@@ -339,9 +339,10 @@ def assignment_balance(
 ) -> pd.DataFrame:
     """Whether each cluster's share of treated units matches the overall share.
 
-    Mechanism: under randomization at the unit level, the number of treated units in a cluster of size n is
-    binomial with n draws and the sample-wide treated share. Each cluster gets an exact two-sided binomial test of its
-    treated count against that share; ``flagged`` marks clusters below ``alpha`` after a Bonferroni correction.
+    Mechanism: each cluster gets a two-sided binomial test using the sample-wide treated share as the
+    assignment probability. The binomial tail is exact for a fixed probability. Using an estimate from the same
+    sample makes this a screening approximation, especially when one cluster is large.
+    ``flagged`` marks clusters below ``alpha`` after a Bonferroni correction.
     ``attrs`` adds a chi-square test of independence between cluster and treatment across all clusters. An
     interviewer who fills in interviews rather than conducting them may also skip the randomization, so a lopsided
     split is a process signal even when the answers look ordinary.
@@ -361,6 +362,8 @@ def assignment_balance(
     """
     treated = _binary(df[treatment], treatment)
     codes, values = labels(df, cluster)
+    if not treated.any() or treated.all():
+        raise ValueError("Assignment balance requires observations in both treatment arms")
     overall = treated.mean()
     units = np.bincount(codes, minlength=len(values))
     n_treated = np.bincount(codes, weights=treated, minlength=len(values)).astype(np.int64)
