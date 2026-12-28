@@ -207,3 +207,17 @@ def test_area_level_checks_are_calibrated_on_clean_surveys():
         p_values = np.array(p_values)
         assert np.mean(p_values < 0.05) < 0.1
         assert np.mean(p_values < 0.5) > 0.2
+
+
+def test_tied_best_matches_prefer_more_answers_then_stable_labels():
+    df = pd.DataFrame(np.random.default_rng(87).integers(2, size=(30, 20))).astype(float)
+    df.loc[1] = df.loc[2] = df.loc[0].copy()
+    df.loc[1, 10:] = np.nan
+    for frame in (df, df.iloc[::-1]):
+        match = percent_match(frame, list(df)).loc[0]
+        assert match["best_partner"] == 2
+        assert match["jointly_answered"] == 20
+        assert match["flagged"]
+    df.loc[3] = df.loc[0]
+    for frame in (df, df.iloc[::-1]):
+        assert percent_match(frame, list(df)).loc[0, "best_partner"] == 2

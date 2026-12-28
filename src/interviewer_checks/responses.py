@@ -109,7 +109,9 @@ def percent_match(
         ``expected_match``, ``excess``, ``p_value``, ``p_adjusted``, ``flagged``, and ``partner_same_area`` /
         ``partner_same_interviewer`` when those columns are given. ``attrs`` holds ``items``, ``candidate_pairs``,
         ``share_at_85`` (the share of interviews with a best match of at least 0.85, for comparison with the fixed
-        threshold), ``exact_duplicate_pairs`` and ``flagged``.
+        threshold), ``exact_duplicate_pairs`` and ``flagged``. Unpartnered interviews count in this denominator.
+        With no candidate pairs the share is undefined. Ties in match share favor more jointly answered items,
+        then the lexicographically first index label as text. Use unique, stable labels for reproducible ties.
     """
     if within_area and area is None:
         raise ValueError("within_area=True needs an area column")
@@ -126,8 +128,11 @@ def percent_match(
     candidates = np.zeros(n_rows, dtype=np.int64)
     exact = np.zeros(n_rows, dtype=np.int64)
     groups = [np.flatnonzero(area_codes == code) for code in np.unique(area_codes)] if within_area else [None]
+    # Stable labels make equally informative matches reproducible when rows are reordered.
+    labels_as_text = np.asarray(df.index.map(str))
     for members in groups:
         members = np.arange(n_rows) if members is None else members
+        members = members[np.argsort(labels_as_text[members], kind="stable")]
         pool_indicators, pool_answered = indicators[members], answered[members]
         for start in range(0, len(members), chunk_size):
             rows = members[start : start + chunk_size]
@@ -136,7 +141,8 @@ def percent_match(
             eligible = both >= max(min_both, 1)
             eligible[np.arange(len(rows)), np.arange(start, start + len(rows))] = False
             share = np.where(eligible, agree / np.maximum(both, 1), -1.0)
-            pick = share.argmax(axis=1)
+            tied = share == share.max(axis=1, keepdims=True)
+            pick = np.where(tied, both, -1).argmax(axis=1)
             has = eligible.any(axis=1)
             index = np.arange(len(rows))
             best[rows] = np.where(has, share[index, pick], np.nan)
