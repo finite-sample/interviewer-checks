@@ -669,7 +669,7 @@ make format     # isort + black
 make lint       # black --check, isort --check-only, flake8 (line length 120)
 make test       # pytest
 make check      # lint + test
-make ci-docker  # make check inside the standard python:3.13 image
+make ci-docker  # make check inside the standard python:3.14-slim image
 ```
 
 The version lives only in `pyproject.toml`, and `interviewer_checks.__version__` reads it from the installed metadata.
